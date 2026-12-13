@@ -698,7 +698,9 @@ func (self *_parser) parseForOrForInStatement() ast.Statement {
 	forAwait := self.token == token.AWAIT && self.scope.inAsync
 	if forAwait {
 		self.next()
+		self.markTopLevelAwait()
 	}
+
 	self.expect(token.LEFT_PARENTHESIS)
 
 	var initializer ast.ForLoopInitializer
