@@ -787,20 +787,26 @@ func (r *Runtime) regexpproto_stdMatcher(call FunctionCall) Value {
 	if rx == nil {
 		return r.regexpproto_stdMatcherGeneric(thisObj, s)
 	}
-	if rx.pattern.global {
-		rx.setOwnStr("lastIndex", intToValue(0), true)
-		results := rx.pattern.findAllSubmatchIndex(s, 0, -1, rx.pattern.sticky)
-		if len(results) == 0 {
-			return _null
-		}
-		a := make([]Value, 0, len(results))
-		for _, result := range results {
-			a = append(a, s.Substring(result.indexes[0], result.indexes[1]))
-		}
-		return r.newArrayValues(a)
-	} else {
+
+	if !rx.pattern.global {
 		return rx.exec(s)
 	}
+
+	rx.setOwnStr("lastIndex", intToValue(0), true)
+	buf := regexpMatchBufferPool.Get().(*regexpMatchBuffer)
+	defer buf.release()
+
+	results := rx.pattern.findAllSubmatchIndex(s, 0, -1, rx.pattern.sticky, buf)
+	if len(results) == 0 {
+		return _null
+	}
+
+	a := make([]Value, 0, len(results))
+	for _, result := range results {
+		a = append(a, s.Substring(result.indexes[0], result.indexes[1]))
+	}
+
+	return r.newArrayValues(a)
 }
 
 func (r *Runtime) regexpproto_stdSearchGeneric(rxObj *Object, arg String) Value {
@@ -1051,7 +1057,10 @@ func (r *Runtime) regexpproto_stdSplitter(call FunctionCall) Value {
 	lastIndex := 0
 	found := 0
 
-	results := pattern.findAllSubmatchIndex(s, 0, -1, false)
+	buf := regexpMatchBufferPool.Get().(*regexpMatchBuffer)
+	defer buf.release()
+
+	results := pattern.findAllSubmatchIndex(s, 0, -1, false, buf)
 	if targetLength == 0 {
 		if len(results) == 0 {
 			valueArray = append(valueArray, s)
@@ -1286,7 +1295,10 @@ func (r *Runtime) regexpproto_stdReplacer(call FunctionCall) Value {
 	} else {
 		index = rx.getLastIndex()
 	}
-	found := rx.pattern.findAllSubmatchIndex(s, toIntStrict(index), find, rx.pattern.sticky)
+	buf := regexpMatchBufferPool.Get().(*regexpMatchBuffer)
+	defer buf.release()
+
+	found := rx.pattern.findAllSubmatchIndex(s, toIntStrict(index), find, rx.pattern.sticky, buf)
 	if rx.pattern.global || rx.pattern.sticky {
 		var newLastIndex int64
 		if !rx.pattern.global && len(found) > 0 {

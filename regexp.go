@@ -2,8 +2,9 @@ package sobek
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"sort"
+	"sync"
 	"unicode/utf16"
 
 	"github.com/ad3n/regexp2/v2"
@@ -11,33 +12,87 @@ import (
 	"github.com/ad3n/sobek/unistring"
 )
 
-type regexp2MatchCache struct {
-	target String
-	runes  []rune
-	posMap []int
-}
+const (
+	maxPooledRegexpInput = 4096
+	minRegexpSIMDInput   = 64
+)
 
-// Not goroutine-safe. Use regexp2Wrapper.clone()
-type regexp2Wrapper struct {
-	checkInterrupt func()
-	rx             *regexp2.Regexp
-	cache          *regexp2MatchCache
-}
+var (
+	regexpMatchCachePool  = sync.Pool{New: func() any { return new(regexp2MatchCache) }}
+	regexpMatchBufferPool = sync.Pool{New: func() any { return new(regexpMatchBuffer) }}
+)
 
-// Not goroutine-safe. Use regexpPattern.clone()
-type regexpPattern struct {
-	regexp2Wrapper                                         *regexp2Wrapper
-	global, ignoreCase, multiline, dotAll, sticky, unicode bool
-}
+type (
+	regexpInput struct {
+		runes  []rune
+		posMap []int
+	}
 
-type regexpResult struct {
-	indexes []int
-	groups  []string
-}
+	regexp2MatchCache struct {
+		target String
+		input  regexpInput
+	}
 
-func (result *regexpResult) appendIndexesAndGroup(index1, index2 int, name string) {
-	result.indexes = append(result.indexes, index1, index2)
-	result.groups = append(result.groups, name)
+	regexp2Wrapper struct {
+		checkInterrupt func()
+		rx             *regexp2.Regexp
+		cache          *regexp2MatchCache
+	}
+
+	regexpPattern struct {
+		regexp2Wrapper                                         *regexp2Wrapper
+		global, ignoreCase, multiline, dotAll, sticky, unicode bool
+	}
+
+	regexpResult struct {
+		indexes []int
+		groups  []string
+	}
+
+	regexpExecResult struct {
+		groups   [4]string
+		overflow regexpResult
+		indexes  [8]int
+		count    int
+	}
+
+	regexpMatchBuffer struct {
+		input   regexpInput
+		results []regexpResult
+		indexes []int
+		groups  []string
+	}
+
+	regexpObject struct {
+		source String
+
+		pattern *regexpPattern
+		baseObject
+
+		standard bool
+	}
+)
+
+func (b *regexpMatchBuffer) release() {
+	b.input.trim()
+	if cap(b.results) > 512 {
+		b.results = nil
+	}
+
+	if cap(b.indexes) > 2048 {
+		b.indexes = nil
+	}
+
+	if cap(b.groups) > 64 {
+		b.groups = nil
+	}
+
+	clear(b.results)
+	clear(b.groups)
+	b.results = b.results[:0]
+	b.indexes = b.indexes[:0]
+	b.groups = b.groups[:0]
+	regexpMatchBufferPool.Put(b)
 }
 
 func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*regexp2Wrapper, error) {
@@ -62,8 +117,8 @@ func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*r
 	return &regexp2Wrapper{rx: regexp2Pattern}, nil
 }
 
-func (p *regexpPattern) findAllSubmatchIndex(s String, start int, limit int, sticky bool) []regexpResult {
-	return p.regexp2Wrapper.findAllSubmatchIndex(s, start, limit, sticky, p.unicode)
+func (p *regexpPattern) findAllSubmatchIndex(s String, start, limit int, sticky bool, buf *regexpMatchBuffer) []regexpResult {
+	return p.regexp2Wrapper.findAllSubmatchIndex(s, start, limit, sticky, p.unicode, buf)
 }
 
 // clone creates a copy of the regexpPattern which can be used concurrently.
@@ -82,40 +137,107 @@ func (p *regexpPattern) clone() *regexpPattern {
 	return ret
 }
 
-type regexpObject struct {
-	source String
-
-	pattern *regexpPattern
-	baseObject
-
-	standard bool
-}
-
-func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, unicode bool, captures *regexpResult) (int, int) {
-	var runes []rune
-	var posMap []int
-	mappedStart := start
-	var splitPair bool
-
-	if cache := r.cache; cache != nil && cache.target.SameAs(s) && (cache.posMap != nil) == unicode {
-		runes, posMap = cache.runes, cache.posMap
-		if unicode {
-			mappedStart, splitPair = posMapReverseLookup(posMap, start)
-		}
-	} else if unicode {
-		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
-	} else if ascii, ok := s.(asciiString); ok && cache != nil && len(cache.runes) == len(ascii) {
-		runes = cache.runes
-		for i := range len(ascii) {
-			runes[i] = rune(ascii[i])
-		}
-
-		cache.target = s
-		cache.posMap = nil
-	} else {
-		runes = s.utf16Runes()
+func (input *regexpInput) trim() {
+	if cap(input.runes) > maxPooledRegexpInput {
+		input.runes = nil
 	}
 
+	if cap(input.posMap) > maxPooledRegexpInput+1 {
+		input.posMap = nil
+	}
+}
+
+func (input *regexpInput) load(ascii asciiString, utf16String unicodeString, unicode bool) {
+	input.posMap = input.posMap[:0]
+	if utf16String == nil {
+		input.runes = slices.Grow(input.runes[:0], len(ascii))[:len(ascii)]
+		dst := input.runes
+		if len(ascii) >= minRegexpSIMDInput {
+			n := widenRegexpASCII(dst, ascii)
+			dst, ascii = dst[n:], ascii[n:]
+		}
+
+		for i := range len(ascii) {
+			dst[i] = rune(ascii[i])
+		}
+
+		return
+	}
+
+	units := utf16String[1:]
+	input.runes = slices.Grow(input.runes[:0], len(units))
+	if !unicode {
+		input.runes = input.runes[:len(units)]
+		dst := input.runes
+		if len(units) >= minRegexpSIMDInput {
+			n := widenRegexpUTF16(dst, units)
+			dst, units = dst[n:], units[n:]
+		}
+
+		for i, unit := range units {
+			dst[i] = rune(unit)
+		}
+
+		return
+	}
+
+	input.posMap = slices.Grow(input.posMap, len(units)+1)
+	for i := 0; i < len(units); i++ {
+		unit := units[i]
+		r := rune(unit)
+		input.posMap = append(input.posMap, i)
+		if isUTF16FirstSurrogate(unit) && i+1 < len(units) && isUTF16SecondSurrogate(units[i+1]) {
+			r = utf16.DecodeRune(r, rune(units[i+1]))
+			i++
+		}
+
+		input.runes = append(input.runes, r)
+	}
+
+	input.posMap = append(input.posMap, len(units))
+}
+
+func (input *regexpInput) startIndex(start int) (int, bool) {
+	if len(input.posMap) == 0 {
+		return start, false
+	}
+
+	mapped := sort.SearchInts(input.posMap, start)
+	if mapped < len(input.posMap) && input.posMap[mapped] != start {
+		return mapped - 1, true
+	}
+
+	return mapped, false
+}
+
+func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, unicode bool, captures *regexpExecResult) (int, int) {
+	cache := r.cache
+	if cache == nil {
+		cache = regexpMatchCachePool.Get().(*regexp2MatchCache)
+		defer func() {
+			if cache.target == nil {
+				cache.input.trim()
+				regexpMatchCachePool.Put(cache)
+			}
+		}()
+	}
+
+	if cache.target == nil || !cache.target.SameAs(s) {
+		cache.target = nil
+		cache.input.trim()
+		a, u := devirtualizeString(s)
+		cache.input.load(a, u, unicode)
+		if cap(cache.input.runes) > maxPooledRegexpInput || cap(cache.input.posMap) > maxPooledRegexpInput+1 {
+			defer func() {
+				if cache.target == nil {
+					cache.input.trim()
+				}
+			}()
+		}
+	}
+
+	runes, posMap := cache.input.runes, cache.input.posMap
+	mappedStart, splitPair := cache.input.startIndex(start)
 	if splitPair {
 		original := runes[mappedStart]
 		_, runes[mappedStart] = utf16.EncodeRune(original)
@@ -126,14 +248,7 @@ func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, unicode bool, ca
 	err := r.rx.FindRunesMatchesWithInterrupt(runes, mappedStart, r.checkInterrupt, func(match regexp2.MatchView) bool {
 		first, end = matchRange(match, 0, posMap)
 		if captures != nil {
-			count := match.GroupCount()
-			captures.indexes = make([]int, 0, count*2)
-			captures.groups = make([]string, 0, count)
-			captures.appendIndexesAndGroup(first, end, r.rx.GroupNameFromNumber(0))
-			for i := 1; i < count; i++ {
-				lo, hi := matchRange(match, i, posMap)
-				captures.appendIndexesAndGroup(lo, hi, r.rx.GroupNameFromNumber(i))
-			}
+			captures.set(match, r.rx, first, end, posMap)
 		}
 
 		return false
@@ -143,15 +258,16 @@ func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, unicode bool, ca
 	}
 
 	if first < 0 {
-		r.cache = nil
+		cache.target = nil
+		cache.input.trim()
 		return -1, 0
 	}
 
+	cache.target = s
 	if r.cache == nil {
-		r.cache = new(regexp2MatchCache)
+		r.cache = cache
 	}
 
-	*r.cache = regexp2MatchCache{target: s, runes: runes, posMap: posMap}
 	return first, end
 }
 
@@ -162,188 +278,98 @@ func matchRange(match regexp2.MatchView, group int, posMap []int) (int, int) {
 	}
 
 	end := start + length
-	if posMap != nil {
+	if len(posMap) != 0 {
 		return posMap[start], posMap[end]
 	}
 
 	return start, end
 }
 
-func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, sticky bool) []regexpResult {
-	runes := s.utf16Runes()
-	if limit < 0 {
-		limit = len(runes) + 1
+func (c *regexpExecResult) set(match regexp2.MatchView, rx *regexp2.Regexp, first, end int, posMap []int) {
+	c.count = match.GroupCount()
+	indexes, groups := c.indexes[:], c.groups[:]
+	if c.count > len(groups) {
+		c.overflow = regexpResult{indexes: make([]int, c.count*2), groups: make([]string, c.count)}
+		indexes, groups = c.overflow.indexes, c.overflow.groups
 	}
-	var results []regexpResult
-	var names []string
-	var flat []int
-	err := r.rx.FindRunesMatchesWithInterrupt(runes, start, r.checkInterrupt, func(match regexp2.MatchView) bool {
-		var result regexpResult
-		if groupCount := match.GroupCount(); groupCount > 1 {
-			if names == nil {
-				names = make([]string, groupCount)
-				for i := 1; i < groupCount; i++ {
-					names[i] = r.rx.GroupNameFromNumber(i)
-				}
-			}
-			base := len(flat)
-			for i := range groupCount {
-				if startPos, length, ok := match.GroupRange(i); ok {
-					flat = append(flat, startPos, startPos+length)
-				} else {
-					flat = append(flat, -1, 0)
-				}
-			}
-			result.indexes = flat[base:len(flat):len(flat)]
-			result.groups = names
-		} else {
-			// Reading the whole-match interval directly avoids materialising
-			// Group objects which the callers would not use anyway.
-			base := len(flat)
-			startPos, length, _ := match.GroupRange(0)
-			flat = append(flat, startPos, startPos+length)
-			result.indexes = flat[base:len(flat):len(flat)]
-		}
 
-		if sticky && len(result.indexes) > 1 {
-			if result.indexes[0] != start {
-				return false
-			}
-			if result.indexes[0] == result.indexes[1] {
-				start = advanceStringIndex(s, start, false)
-			} else {
-				start = result.indexes[1]
-			}
-		}
-
-		results = append(results, result)
-		limit--
-		return limit > 0
-	})
-	if err != nil {
-		panic(rangeError(err.Error()))
+	indexes[0], indexes[1] = first, end
+	for i := 1; i < c.count; i++ {
+		indexes[2*i], indexes[2*i+1] = matchRange(match, i, posMap)
+		groups[i] = rx.GroupNameFromNumber(i)
 	}
-	return results
 }
 
-func buildPosMap(rd io.RuneReader, l, start int) (posMap []int, runes []rune, mappedStart int, splitPair bool) {
-	posMap = make([]int, 0, l+1)
-	curPos := 0
-	runes = make([]rune, 0, l)
-	startFound := false
-	for {
-		if !startFound {
-			if curPos == start {
-				mappedStart = len(runes)
-				startFound = true
-			}
-			if curPos > start {
-				// start position splits a surrogate pair
-				mappedStart = len(runes) - 1
-				splitPair = true
-				startFound = true
-			}
-		}
-		rn, size, err := rd.ReadRune()
-		if err != nil {
-			break
-		}
-		runes = append(runes, rn)
-		posMap = append(posMap, curPos)
-		curPos += size
+func (c *regexpExecResult) result() regexpResult {
+	if c.count > len(c.groups) {
+		return c.overflow
 	}
-	posMap = append(posMap, curPos)
-	return
+
+	return regexpResult{indexes: c.indexes[:c.count*2], groups: c.groups[:c.count]}
 }
 
-func posMapReverseLookup(posMap []int, pos int) (int, bool) {
-	mapped := sort.SearchInts(posMap, pos)
-	if mapped < len(posMap) && posMap[mapped] != pos {
-		return mapped - 1, true
-	}
-	return mapped, false
-}
-
-func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, limit int, sticky bool) []regexpResult {
-	var posMap []int
-	var runes []rune
-	var mappedStart int
-	var splitPair bool
-	var savedRune rune
-	if cache := r.cache; cache != nil && cache.posMap != nil && cache.target.SameAs(s) {
-		runes, posMap = cache.runes, cache.posMap
-		mappedStart, splitPair = posMapReverseLookup(posMap, start)
-	} else {
-		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
-	}
-	if splitPair {
-		// temporarily set the rune at mappedStart to the second code point of the pair
-		_, second := utf16.EncodeRune(runes[mappedStart])
-		savedRune, runes[mappedStart] = runes[mappedStart], second
-		defer func() { runes[mappedStart] = savedRune }()
-	}
-	if limit < 0 {
-		limit = len(s) + 1
-	}
-	var results []regexpResult
-	var names []string
-	var flat []int
-	err := r.rx.FindRunesMatchesWithInterrupt(runes, mappedStart, r.checkInterrupt, func(match regexp2.MatchView) bool {
-		var result regexpResult
-		if groupCount := match.GroupCount(); groupCount > 1 {
-			if names == nil {
-				names = make([]string, groupCount)
-				for i := 1; i < groupCount; i++ {
-					names[i] = r.rx.GroupNameFromNumber(i)
-				}
-			}
-			base := len(flat)
-			for i := range groupCount {
-				if startPos, length, ok := match.GroupRange(i); ok {
-					flat = append(flat, posMap[startPos], posMap[startPos+length])
-				} else {
-					flat = append(flat, -1, 0)
-				}
-			}
-			result.indexes = flat[base:len(flat):len(flat)]
-			result.groups = names
-		} else {
-			base := len(flat)
-			startPos, length, _ := match.GroupRange(0)
-			flat = append(flat, posMap[startPos], posMap[startPos+length])
-			result.indexes = flat[base:len(flat):len(flat)]
-		}
-
-		if sticky && len(result.indexes) > 1 {
-			if result.indexes[0] != start {
-				return false
-			}
-			if result.indexes[0] == result.indexes[1] {
-				start = advanceStringIndex(s, start, false)
-			} else {
-				start = result.indexes[1]
-			}
-		}
-
-		results = append(results, result)
-		limit--
-		return limit > 0
-	})
-	if err != nil {
-		panic(rangeError(err.Error()))
-	}
-	return results
-}
-
-func (r *regexp2Wrapper) findAllSubmatchIndex(s String, start, limit int, sticky, fullUnicode bool) []regexpResult {
+func (r *regexp2Wrapper) findAllSubmatchIndex(s String, start, limit int, sticky, fullUnicode bool, buf *regexpMatchBuffer) []regexpResult {
 	a, u := devirtualizeString(s)
-	if u != nil {
-		if fullUnicode {
-			return r.findAllSubmatchIndexUnicode(u, start, limit, sticky)
-		}
-		return r.findAllSubmatchIndexUTF16(u, start, limit, sticky)
+	fullUnicode = fullUnicode && u != nil
+	input := &buf.input
+	if cache := r.cache; fullUnicode && cache != nil && cache.target != nil && cache.target.SameAs(s) {
+		input = &cache.input
+	} else {
+		input.load(a, u, fullUnicode)
 	}
-	return r.findAllSubmatchIndexUTF16(a, start, limit, sticky)
+
+	runes, posMap := input.runes, input.posMap
+	mappedStart, splitPair := input.startIndex(start)
+	if splitPair {
+		original := runes[mappedStart]
+		_, runes[mappedStart] = utf16.EncodeRune(original)
+		defer func() { runes[mappedStart] = original }()
+	}
+
+	if limit < 0 {
+		limit = s.Length() + 1
+	}
+
+	err := r.rx.FindRunesMatchesWithInterrupt(runes, mappedStart, r.checkInterrupt, func(match regexp2.MatchView) bool {
+		first, end := matchRange(match, 0, posMap)
+		if sticky {
+			if first != start {
+				return false
+			}
+
+			start = end
+			if first == end {
+				start = advanceStringIndex(s, end, fullUnicode)
+			}
+		}
+
+		groupCount := match.GroupCount()
+		if groupCount > 1 && len(buf.groups) == 0 {
+			buf.groups = append(buf.groups, "")
+			for i := 1; i < groupCount; i++ {
+				buf.groups = append(buf.groups, r.rx.GroupNameFromNumber(i))
+			}
+		}
+
+		base := len(buf.indexes)
+		buf.indexes = append(buf.indexes, first, end)
+		for i := 1; i < groupCount; i++ {
+			lo, hi := matchRange(match, i, posMap)
+			buf.indexes = append(buf.indexes, lo, hi)
+		}
+
+		buf.results = append(buf.results, regexpResult{
+			indexes: buf.indexes[base:len(buf.indexes):len(buf.indexes)],
+			groups:  buf.groups,
+		})
+		limit--
+		return limit > 0
+	})
+	if err != nil {
+		panic(rangeError(err.Error()))
+	}
+
+	return buf.results
 }
 
 func (r *regexp2Wrapper) clone() *regexp2Wrapper {
@@ -431,7 +457,7 @@ func (r *regexpObject) getLastIndex() int64 {
 	return lastIndex
 }
 
-func (r *regexpObject) execRegexp(target String, captures *regexpResult) int {
+func (r *regexpObject) execRegexp(target String, captures *regexpExecResult) int {
 	index := r.getLastIndex()
 	start, end := -1, 0
 	if index >= 0 && index <= int64(target.Length()) {
@@ -449,12 +475,12 @@ func (r *regexpObject) execRegexp(target String, captures *regexpResult) int {
 }
 
 func (r *regexpObject) exec(target String) Value {
-	var result regexpResult
+	var result regexpExecResult
 	if r.execRegexp(target, &result) < 0 {
 		return _null
 	}
 
-	return r.execResultToArray(target, result)
+	return r.execResultToArray(target, result.result())
 }
 
 func (r *regexpObject) test(target String) bool {

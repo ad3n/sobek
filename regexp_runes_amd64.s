@@ -1,0 +1,47 @@
+//go:build !purego
+
+#include "textflag.h"
+
+TEXT ·widenASCIIToRunesAMD64(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src_base+8(FP), SI
+	MOVQ src_len+16(FP), CX
+	PXOR X0, X0
+loop:
+	MOVOU (SI), X1
+	MOVO X1, X2
+	PUNPCKLBW X0, X1
+	PUNPCKHBW X0, X2
+	MOVO X1, X3
+	MOVO X2, X4
+	PUNPCKLWL X0, X1
+	PUNPCKHWL X0, X3
+	PUNPCKLWL X0, X2
+	PUNPCKHWL X0, X4
+	MOVOU X1, 0(DI)
+	MOVOU X3, 16(DI)
+	MOVOU X2, 32(DI)
+	MOVOU X4, 48(DI)
+	ADDQ $16, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	JNZ loop
+	RET
+
+TEXT ·widenUTF16ToRunesAMD64(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	PXOR X0, X0
+loop:
+	MOVOU (SI), X1
+	MOVO X1, X2
+	PUNPCKLWL X0, X1
+	PUNPCKHWL X0, X2
+	MOVOU X1, 0(DI)
+	MOVOU X2, 16(DI)
+	ADDQ $16, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JNZ loop
+	RET

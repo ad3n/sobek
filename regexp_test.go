@@ -542,16 +542,16 @@ func TestRegexpConsecutiveMatchCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regex.self.(*regexpObject).pattern.regexp2Wrapper.cache != nil {
-		t.Fatal("Cache is not nil (non-unicode)")
+	if cache := regex.self.(*regexpObject).pattern.regexp2Wrapper.cache; cache != nil && cache.target != nil {
+		t.Fatal("cache retained the input after a miss (non-unicode)")
 	}
 
 	regex, err = f(true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regex.self.(*regexpObject).pattern.regexp2Wrapper.cache != nil {
-		t.Fatal("Cache is not nil (unicode)")
+	if cache := regex.self.(*regexpObject).pattern.regexp2Wrapper.cache; cache != nil && cache.target != nil {
+		t.Fatal("cache retained the input after a miss (unicode)")
 	}
 }
 
@@ -1380,6 +1380,53 @@ func BenchmarkRegexpTestASCIIIdentifiers(b *testing.B) {
 	}
 }
 
+func BenchmarkRegexpTestAlternatingInputs(b *testing.B) {
+	for _, tc := range []struct {
+		name, pattern string
+		inputs        [2]String
+	}{
+		{"ASCII", `/^a+$/`, [2]String{asciiString("aaa"), asciiString("bbbb")}},
+		{"UTF16", `/^é+$/`, [2]String{newStringValue("éé"), newStringValue("漢漢漢")}},
+		{"Unicode", `/^😀+$/u`, [2]String{newStringValue("😀😀"), newStringValue("😁😁😁")}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			r := New()
+			pattern, err := r.RunString(tc.pattern)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			call := FunctionCall{This: pattern, Arguments: []Value{tc.inputs[0]}}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				call.Arguments[0] = tc.inputs[i]
+				if got := r.regexpproto_test(call); got != r.toBoolean(i == 0) {
+					b.Fatal(got)
+				}
+
+				i ^= 1
+			}
+		})
+	}
+}
+
+func BenchmarkRegexpTestNewLiteralMiss(b *testing.B) {
+	program, err := Compile("", `/^a+$/.test("bbbb")`, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	r := New()
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := r.RunProgram(program)
+		if err != nil || got != valueFalse {
+			b.Fatalf("got %v, %v", got, err)
+		}
+	}
+}
+
 func TestRegexpCacheAcrossEqualLengthInputs(t *testing.T) {
 	testScript(`
 		const re = /(?<id>[a-z]+)/y;
@@ -1392,4 +1439,27 @@ func TestRegexpCacheAcrossEqualLengthInputs(t *testing.T) {
 			first[0] === "ab" && first.groups.id === "ab" && first.input === "ab12" &&
 			re.exec("gh78").groups.id === "gh";
 	`, valueTrue, t)
+}
+
+func TestRegexpPooledMatchesSurviveReentry(t *testing.T) {
+	testScriptWithTestLib(`
+		const rx = /(?<letter>[ab])(?<astral>😀)?/gu;
+		const captures = [];
+		const replaced = "a😀b".replace(rx, (match, letter, astral, index, input, groups) => {
+			captures.push(groups);
+			assert.sameValue(input, "a😀b");
+			assert.sameValue(index, letter === "a" ? 0 : 3);
+			assert.sameValue(astral, letter === "a" ? "😀" : undefined);
+			assert.sameValue("aba".replace(rx, "$<letter>!"), "a!b!a!");
+			assert.sameValue("aba".match(rx).join(","), "a,b,a");
+			assert.throws(Error, () => "a".replace(rx, () => { throw new Error(); }));
+			return groups.letter.toUpperCase();
+		});
+		assert.sameValue(replaced, "AB");
+		assert.sameValue(captures[0].letter, "a");
+		assert.sameValue(captures[0].astral, "😀");
+		assert.sameValue(captures[1].letter, "b");
+		assert.sameValue(captures[1].astral, undefined);
+		assert.sameValue("a😀b".replace(rx, "$<letter>"), "ab");
+	`, _undefined, t)
 }
